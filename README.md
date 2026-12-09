@@ -36,7 +36,7 @@ Updates are automatic: your userscript manager checks this repo and installs a n
 </p>
 
 <h2>Discord Member Count</h2>
-<p>Shows the total number of people in a channel's member list (all groups added up, e.g. Online + Offline) next to the member list icon in the channel header. Works while the member list is hidden, and updates when you switch channels or servers. Click the number to show or hide the member list.</p>
+<p>Shows the total number of people in a channel's member list (all groups added up, e.g. Online + Offline) next to the member list icon in the channel header. Works while the member list is closed: it updates live while the list is open and refreshes every 5 minutes while it is closed. Click the number to show or hide the member list.</p>
 <p>
   <a href="https://raw.githubusercontent.com/rycpot/userscripts-public/main/discord-member-count.user.js">
     <img src="https://img.shields.io/badge/Install-Userscript-4CAF50?style=for-the-badge&logo=tampermonkey&logoColor=white" alt="Install Discord Member Count">

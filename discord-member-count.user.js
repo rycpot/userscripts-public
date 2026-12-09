@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord Member Count
 // @namespace    discord-member-count
-// @version      4
+// @version      5
 // @description  Shows the total of all member list groups (e.g. Online + Offline) next to the member list icon in Discord's channel header, even while the member list is closed.
 // @match        https://discord.com/*
 // @match        https://*.discord.com/*
@@ -24,7 +24,8 @@
 //   panel is closed and this channel has no count yet, the script opens the
 //   panel off-screen for a moment, reads the count, and closes it again.
 // - Counts are remembered per channel, so the number stays while the panel is
-//   closed and updates whenever the list is on screen.
+//   closed, updates live whenever the list is on screen, and is re-read
+//   off-screen every 5 minutes while the panel is closed.
 // (@sandbox raw / @inject-into page run the script in the page itself, where
 // React's data on elements is visible.)
 
@@ -43,6 +44,7 @@
   const MAX_PRIME_TRIES = 3;
   const PRIME_RETRY_MS = 8000;
   let retryTimer = null;
+  const REFRESH_MS = 5 * 60 * 1000; // re-read a closed panel's count this often
   let priming = false;
 
   function routeIds() {
@@ -148,13 +150,17 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  async function prime(channelId) {
+  // refresh = re-reading a channel that already has a count.
+  async function prime(channelId, refresh) {
     if (priming) return;
     priming = true;
-    const t = primeTries.get(channelId) || { tries: 0, last: 0 };
-    t.tries++;
-    t.last = Date.now();
-    primeTries.set(channelId, t);
+    if (!refresh) {
+      const t = primeTries.get(channelId) || { tries: 0, last: 0 };
+      t.tries++;
+      t.last = Date.now();
+      primeTries.set(channelId, t);
+    }
+    let opened = false;
     ensureStyle();
     const root = document.documentElement;
     root.setAttribute(PRIMING_ATTR, "");
@@ -162,6 +168,7 @@
       const open = document.querySelector('[role="button"][aria-label="Show Member List"]');
       if (!open) return;
       open.click();
+      opened = true;
       // Wait for the list and for its counts to arrive (up to ~6 s).
       let got = null;
       for (let i = 0; i < 60; i++) {
@@ -170,9 +177,14 @@
         got = readList();
         if (got && got.exact) break;
       }
-      if (got && routeIds()?.channelId === channelId) totals.set(channelId, got);
+      const prev = totals.get(channelId);
+      if (got && routeIds()?.channelId === channelId && (got.exact || !prev || !prev.exact)) {
+        totals.set(channelId, { ...got, at: Date.now() });
+      } else if (prev) {
+        prev.at = Date.now(); // keep the old number; try again next interval
+      }
     } finally {
-      const close = document.querySelector('[role="button"][aria-label="Hide Member List"]');
+      const close = opened && document.querySelector('[role="button"][aria-label="Hide Member List"]');
       if (close) close.click();
       await sleep(50);
       root.removeAttribute(PRIMING_ATTR);
@@ -199,13 +211,13 @@
     if (live) {
       const prev = totals.get(ids.channelId);
       // Don't replace an exact count with a partial one.
-      if (live.exact || !prev || !prev.exact) totals.set(ids.channelId, live);
+      if (live.exact || !prev || !prev.exact) totals.set(ids.channelId, { ...live, at: Date.now() });
     }
 
     const total = totals.get(ids.channelId);
+    const closed = button.getAttribute("aria-label") === "Show Member List";
     if (!total) {
       if (badge) badge.remove();
-      const closed = button.getAttribute("aria-label") === "Show Member List";
       const t = primeTries.get(ids.channelId);
       const canTry = !t || (t.tries < MAX_PRIME_TRIES && Date.now() - t.last > PRIME_RETRY_MS);
       if (closed && canTry) prime(ids.channelId);
@@ -233,6 +245,11 @@
       ? "Members in this channel's member list (all groups)"
       : "Members in the loaded part of the member list";
     if (badge.title !== title) badge.title = title;
+
+    // Refresh a closed panel's count every few minutes while Discord is in view.
+    if (closed && !live && Date.now() - total.at > REFRESH_MS && document.visibilityState === "visible") {
+      prime(ids.channelId, true);
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -256,5 +273,8 @@
     }
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  // Nothing on the page changes when only the clock moves, so check for a due
+  // refresh every half minute.
+  setInterval(schedule, 30 * 1000);
   schedule();
 })();
