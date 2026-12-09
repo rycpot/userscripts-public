@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord Member Count
 // @namespace    discord-member-count
-// @version      3
+// @version      4
 // @description  Shows the total of all member list groups (e.g. Online + Offline) next to the member list icon in Discord's channel header, even while the member list is closed.
 // @match        https://discord.com/*
 // @match        https://*.discord.com/*
@@ -39,7 +39,10 @@
   const LIST_SEL = '[role="list"][data-list-id^="members-"]';
 
   const totals = new Map();   // channelId -> { n, exact }
-  const primed = new Set();   // channelIds we already opened off-screen
+  const primeTries = new Map(); // channelId -> { tries, last } for off-screen opens
+  const MAX_PRIME_TRIES = 3;
+  const PRIME_RETRY_MS = 8000;
+  let retryTimer = null;
   let priming = false;
 
   function routeIds() {
@@ -66,7 +69,10 @@
         if (!Number.isFinite(n)) { ok = false; break; }
         sum += n;
       }
-      if (ok) return sum;
+      // Discord builds the list before the counts arrive, with every count
+      // at 0. Nobody's channel list is really empty (you're in it), so 0
+      // means "not loaded yet".
+      if (ok) return sum > 0 ? sum : null;
     }
     return null;
   }
@@ -91,7 +97,7 @@
       sum += n;
       found = true;
     }
-    return found ? sum : null;
+    return found && sum > 0 ? sum : null;
   }
 
   function readList() {
@@ -145,7 +151,10 @@
   async function prime(channelId) {
     if (priming) return;
     priming = true;
-    primed.add(channelId);
+    const t = primeTries.get(channelId) || { tries: 0, last: 0 };
+    t.tries++;
+    t.last = Date.now();
+    primeTries.set(channelId, t);
     ensureStyle();
     const root = document.documentElement;
     root.setAttribute(PRIMING_ATTR, "");
@@ -153,9 +162,9 @@
       const open = document.querySelector('[role="button"][aria-label="Show Member List"]');
       if (!open) return;
       open.click();
-      // Wait for the list (up to ~3 s), then for its group data.
+      // Wait for the list and for its counts to arrive (up to ~6 s).
       let got = null;
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 60; i++) {
         await sleep(100);
         if (routeIds()?.channelId !== channelId) break;
         got = readList();
@@ -197,7 +206,12 @@
     if (!total) {
       if (badge) badge.remove();
       const closed = button.getAttribute("aria-label") === "Show Member List";
-      if (closed && !primed.has(ids.channelId)) prime(ids.channelId);
+      const t = primeTries.get(ids.channelId);
+      const canTry = !t || (t.tries < MAX_PRIME_TRIES && Date.now() - t.last > PRIME_RETRY_MS);
+      if (closed && canTry) prime(ids.channelId);
+      else if (closed && t && t.tries < MAX_PRIME_TRIES && !retryTimer) {
+        retryTimer = setTimeout(() => { retryTimer = null; schedule(); }, PRIME_RETRY_MS);
+      }
       return;
     }
 
