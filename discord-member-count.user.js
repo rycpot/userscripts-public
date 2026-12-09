@@ -1,146 +1,87 @@
 // ==UserScript==
 // @name         Discord Member Count
 // @namespace    discord-member-count
-// @version      2
-// @description  Shows the total of all member list groups (e.g. Online + Offline) next to the member list icon in Discord's channel header, even while the member list is hidden or not fully loaded.
+// @version      3
+// @description  Shows the total of all member list groups (e.g. Online + Offline) next to the member list icon in Discord's channel header, even while the member list is closed.
 // @match        https://discord.com/*
 // @match        https://*.discord.com/*
 // @run-at       document-idle
 // @noframes
 // @grant        none
+// @sandbox      raw
+// @inject-into  page
 // @icon         https://discord.com/favicon.ico
 // @downloadURL  https://raw.githubusercontent.com/rycpot/userscripts-public/main/discord-member-count.user.js
 // @updateURL    https://raw.githubusercontent.com/rycpot/userscripts-public/main/discord-member-count.user.js
 // ==/UserScript==
 
+// How it works
+// - Discord's member list component receives every group of the list with its
+//   full count (props.groups = [{ type, id, title, count, ... }]), even for
+//   groups the virtualized list hasn't rendered. The script reads that from
+//   React's data on the list element and adds the counts up.
+// - Discord only builds the member list while the panel is open. When the
+//   panel is closed and this channel has no count yet, the script opens the
+//   panel off-screen for a moment, reads the count, and closes it again.
+// - Counts are remembered per channel, so the number stays while the panel is
+//   closed and updates whenever the list is on screen.
+// (@sandbox raw / @inject-into page run the script in the page itself, where
+// React's data on elements is visible.)
+
 (() => {
   "use strict";
 
   const BADGE_ID = "dmc-member-total";
+  const PRIMING_ATTR = "data-dmc-priming";
   const BUTTON_SEL =
     '[role="button"][aria-label="Show Member List"],' +
     '[role="button"][aria-label="Hide Member List"]';
   const LIST_SEL = '[role="list"][data-list-id^="members-"]';
 
-  // The page's own window. With @grant none this is usually `window` already,
-  // but some userscript managers wrap it.
-  const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
-
-  // ---------------------------------------------------------------------
-  // Source 1: Discord's own data stores.
-  // ChannelMemberStore holds every member list group with its full count,
-  // whether or not the (virtualized) list has rendered it, and whether or not
-  // the member panel is open. Discord loads it lazily, so keep looking until
-  // it shows up instead of giving up after the first try.
-  // ---------------------------------------------------------------------
-  let memberStore = null;      // ChannelMemberStore
-  let countStore = null;       // GuildMemberCountStore
-  let lastSearch = 0;
-  let searches = 0;
-  const SEARCH_EVERY_MS = 2000;
-  const MAX_SEARCHES = 90; // about 3 minutes, then stop scanning
-
-  function storeNamed(o, name) {
-    if (!o || (typeof o !== "object" && typeof o !== "function")) return false;
-    try {
-      return typeof o.getName === "function" && o.getName() === name;
-    } catch (_) { return false; }
-  }
-
-  function findStores() {
-    if ((memberStore && countStore) || searches >= MAX_SEARCHES) return;
-    const now = Date.now();
-    if (now - lastSearch < SEARCH_EVERY_MS) return;
-    lastSearch = now;
-    searches++;
-
-    const chunk = pageWindow.webpackChunkdiscord_app;
-    if (!chunk || typeof chunk.push !== "function") return;
-    let req = null;
-    try {
-      chunk.push([[Symbol("dmc")], {}, (r) => { req = r; }]);
-      chunk.pop();
-    } catch (_) { /* ignore */ }
-    if (!req || !req.c) return;
-
-    const check = (v) => {
-      if (!memberStore && storeNamed(v, "ChannelMemberStore") && typeof v.getProps === "function") {
-        memberStore = v;
-        if (typeof v.addChangeListener === "function") v.addChangeListener(schedule);
-      } else if (!countStore && storeNamed(v, "GuildMemberCountStore") && typeof v.getMemberCount === "function") {
-        countStore = v;
-        if (typeof v.addChangeListener === "function") v.addChangeListener(schedule);
-      }
-    };
-
-    for (const id in req.c) {
-      if (memberStore && countStore) break;
-      let exp;
-      try { exp = req.c[id] && req.c[id].exports; } catch (_) { continue; }
-      if (!exp || (typeof exp !== "object" && typeof exp !== "function")) continue;
-      check(exp);
-      let keys;
-      try { keys = Object.keys(exp); } catch (_) { continue; }
-      for (const k of keys) {
-        let v;
-        try { v = exp[k]; } catch (_) { continue; }
-        check(v);
-      }
-    }
-  }
+  const totals = new Map();   // channelId -> { n, exact }
+  const primed = new Set();   // channelIds we already opened off-screen
+  let priming = false;
 
   function routeIds() {
     const m = location.pathname.match(/^\/channels\/(\d+)\/(\d+)/);
     return m ? { guildId: m[1], channelId: m[2] } : null;
   }
 
-  // Sum of every member list group for this channel, from Discord's data.
-  function totalFromMemberStore(ids) {
-    if (!memberStore) return null;
-    try {
-      const props = memberStore.getProps(ids.guildId, ids.channelId);
-      const groups = props && props.groups;
-      if (!Array.isArray(groups) || groups.length === 0) return null;
+  // ---------------------------------------------------------------------
+  // Reading the count from the rendered member list.
+  // ---------------------------------------------------------------------
+
+  // Exact: sum of props.groups[].count on the list's React component.
+  function totalFromReact(list) {
+    const key = Object.keys(list).find((k) => k.startsWith("__reactFiber"));
+    if (!key) return null;
+    let f = list[key];
+    for (let i = 0; f && i < 25; i++, f = f.return) {
+      const groups = f.memoizedProps && f.memoizedProps.groups;
+      if (!Array.isArray(groups) || groups.length === 0) continue;
       let sum = 0;
+      let ok = true;
       for (const g of groups) {
-        const n = Number(g && g.count);
-        if (Number.isFinite(n)) sum += n;
+        const n = g && Number(g.count);
+        if (!Number.isFinite(n)) { ok = false; break; }
+        sum += n;
       }
-      return sum;
-    } catch (_) {
-      return null;
+      if (ok) return sum;
     }
+    return null;
   }
 
-  // The server's member count, used before the channel's list data arrives.
-  function totalFromCountStore(ids) {
-    if (!countStore) return null;
-    try {
-      const n = Number(countStore.getMemberCount(ids.guildId));
-      return Number.isFinite(n) && n > 0 ? n : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // ---------------------------------------------------------------------
-  // Source 2 (last resort): the group headers in the member list DOM.
-  // Each header is an <h3> holding a visually hidden span such as
-  // "Online, 1 member" or "[✅] Verified, 15 members". Only used when
-  // Discord's stores can't be reached. The list is virtualized, so this only
-  // sees the groups currently rendered; it is exact for small lists.
-  // ---------------------------------------------------------------------
+  // Fallback: the group headers that are rendered right now. Each header is an
+  // <h3> with a hidden span such as "[✅] Verified, 15 members". The list is
+  // virtualized, so on long lists this can miss groups scrolled out of view.
   function parseCount(text) {
-    // Last number in the text, allowing thousands separators: "1,234 members".
-    const m = String(text).match(/(\d[\d.,\u00a0\u202f ]*)\D*$/);
+    const m = String(text).match(/(\d[\d.,   ]*)\D*$/);
     if (!m) return null;
     const n = parseInt(m[1].replace(/\D/g, ""), 10);
     return Number.isFinite(n) ? n : null;
   }
 
-  function totalFromDom() {
-    const list = document.querySelector(LIST_SEL);
-    if (!list) return null;
+  function totalFromHeaders(list) {
     let sum = 0;
     let found = false;
     for (const h3 of list.querySelectorAll("h3")) {
@@ -153,24 +94,17 @@
     return found ? sum : null;
   }
 
-  function currentTotal(ids) {
-    findStores();
-    const fromList = totalFromMemberStore(ids);
-    if (fromList != null) return { n: fromList, title: "Members in this channel's member list (all groups)" };
-    if (memberStore) {
-      // The store works but has no list for this channel yet.
-      const fromServer = totalFromCountStore(ids);
-      if (fromServer != null) return { n: fromServer, title: "Members in this server" };
-    }
-    const fromDom = totalFromDom();
-    if (fromDom != null) return { n: fromDom, title: "Members in the loaded part of the member list" };
-    const fromServer = totalFromCountStore(ids);
-    if (fromServer != null) return { n: fromServer, title: "Members in this server" };
-    return null;
+  function readList() {
+    const list = document.querySelector(LIST_SEL);
+    if (!list) return null;
+    const exact = totalFromReact(list);
+    if (exact != null) return { n: exact, exact: true };
+    const partial = totalFromHeaders(list);
+    return partial != null ? { n: partial, exact: false } : null;
   }
 
   // ---------------------------------------------------------------------
-  // Badge next to the member list icon.
+  // Opening the panel off-screen once per channel, when it's closed.
   // ---------------------------------------------------------------------
   function ensureStyle() {
     if (document.getElementById(BADGE_ID + "-style")) return;
@@ -193,23 +127,77 @@
         font-variant-numeric: tabular-nums;
       }
       #${BADGE_ID}:hover { color: var(--interactive-hover, #dbdee1); }
+      html[${PRIMING_ATTR}] div:has(> aside[class*="membersWrap_"]),
+      html[${PRIMING_ATTR}] aside[class*="membersWrap_"] {
+        position: fixed !important;
+        left: -10000px !important;
+        top: 0 !important;
+        height: 100vh !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
 
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function prime(channelId) {
+    if (priming) return;
+    priming = true;
+    primed.add(channelId);
+    ensureStyle();
+    const root = document.documentElement;
+    root.setAttribute(PRIMING_ATTR, "");
+    try {
+      const open = document.querySelector('[role="button"][aria-label="Show Member List"]');
+      if (!open) return;
+      open.click();
+      // Wait for the list (up to ~3 s), then for its group data.
+      let got = null;
+      for (let i = 0; i < 30; i++) {
+        await sleep(100);
+        if (routeIds()?.channelId !== channelId) break;
+        got = readList();
+        if (got && got.exact) break;
+      }
+      if (got && routeIds()?.channelId === channelId) totals.set(channelId, got);
+    } finally {
+      const close = document.querySelector('[role="button"][aria-label="Hide Member List"]');
+      if (close) close.click();
+      await sleep(50);
+      root.removeAttribute(PRIMING_ATTR);
+      priming = false;
+      schedule();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Badge next to the member list icon.
+  // ---------------------------------------------------------------------
   function render() {
+    if (priming) return;
     const button = document.querySelector(BUTTON_SEL);
     let badge = document.getElementById(BADGE_ID);
-
     const ids = routeIds();
+
     if (!button || !ids) {
       if (badge) badge.remove();
       return;
     }
 
-    const total = currentTotal(ids);
-    if (total == null) {
+    const live = readList();
+    if (live) {
+      const prev = totals.get(ids.channelId);
+      // Don't replace an exact count with a partial one.
+      if (live.exact || !prev || !prev.exact) totals.set(ids.channelId, live);
+    }
+
+    const total = totals.get(ids.channelId);
+    if (!total) {
       if (badge) badge.remove();
+      const closed = button.getAttribute("aria-label") === "Show Member List";
+      if (closed && !primed.has(ids.channelId)) prime(ids.channelId);
       return;
     }
 
@@ -227,12 +215,14 @@
     }
     const text = total.n.toLocaleString();
     if (badge.textContent !== text) badge.textContent = text;
-    if (badge.title !== total.title) badge.title = total.title;
+    const title = total.exact
+      ? "Members in this channel's member list (all groups)"
+      : "Members in the loaded part of the member list";
+    if (badge.title !== title) badge.title = title;
   }
 
   // ---------------------------------------------------------------------
-  // Updates: DOM changes (channel/server switches, list updates) and store
-  // changes, batched to one render per frame.
+  // Updates: channel/server switches and list changes, one render per frame.
   // ---------------------------------------------------------------------
   let pending = false;
   function schedule() {
@@ -245,21 +235,12 @@
   }
 
   const observer = new MutationObserver((mutations) => {
-    // Ignore changes we cause ourselves.
     for (const m of mutations) {
       const t = m.target;
       const own = t && (t.id === BADGE_ID || (t.parentNode && t.parentNode.id === BADGE_ID));
-      if (!own) {
-        schedule();
-        return;
-      }
+      if (!own) { schedule(); return; }
     }
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-  // Discord's stores can load after the page settles; retry until found.
-  const retry = setInterval(() => {
-    if ((memberStore && countStore) || searches >= MAX_SEARCHES) { clearInterval(retry); return; }
-    schedule();
-  }, SEARCH_EVERY_MS);
   schedule();
 })();
