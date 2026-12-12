@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Usage Monitor
 // @namespace    claude-usage-monitor
-// @version      1.0.4
+// @version      2
 // @description  Shows Claude usage limits, and any active usage credit, in an indicator at the bottom of the sidebar.
 // @match        https://claude.ai/*
 // @run-at       document-idle
@@ -527,7 +527,44 @@
       if (tray.getBoundingClientRect().width < 160) continue;
       return tray;
     }
-    return null;
+    return findAccountRowBlock();
+  }
+
+  // The chat sidebar no longer uses .df-bottom-tray (Dec 2026), so find the
+  // account button instead and climb to the block that holds it at the bottom
+  // of the sidebar column.
+  function findAccountButton() {
+    const tagged = document.querySelector('[data-testid="user-menu-button"]');
+    if (tagged && !tagged.closest(`#${CONTAINER_ID}`) && isShown(tagged)) return tagged;
+    const planText = /\b(Free|Pro|Max|Team|Enterprise)( plan)?\b/;
+    const buttons = document.querySelectorAll('nav button[aria-haspopup], aside button[aria-haspopup], nav [role="button"][aria-haspopup]');
+    let best = null;
+    for (const button of buttons) {
+      if (button.closest(`#${CONTAINER_ID}`) || !isShown(button)) continue;
+      if (!planText.test(button.textContent || "")) continue;
+      if (!best || button.getBoundingClientRect().bottom > best.getBoundingClientRect().bottom) best = button;
+    }
+    return best;
+  }
+
+  function findAccountRowBlock() {
+    const button = findAccountButton();
+    if (!button) return null;
+    const rect = button.getBoundingClientRect();
+    if (rect.left > window.innerWidth / 2) return null;
+    // Climb while the parent is still just the footer (not much taller than
+    // the button). The first parent that's much taller is the sidebar column,
+    // and the element below it is the account row block we sit above.
+    let block = button;
+    while (block.parentElement && block.parentElement !== document.body) {
+      const parent = block.parentElement;
+      const parentRect = parent.getBoundingClientRect();
+      if (parentRect.height > rect.height * 3 + 40) break;
+      block = parent;
+    }
+    if (!block.parentElement || block.parentElement === document.body) return null;
+    if (block.getBoundingClientRect().width < 160) return null;
+    return block;
   }
 
 
@@ -555,6 +592,10 @@
     if (line.content !== "none") {
       if (visible(line.backgroundColor)) colour = line.backgroundColor;
       else if (parseFloat(line.borderTopWidth) > 0 && visible(line.borderTopColor)) colour = line.borderTopColor;
+    }
+    if (!colour) {
+      const own = getComputedStyle(tray);
+      if (parseFloat(own.borderTopWidth) > 0 && visible(own.borderTopColor)) colour = own.borderTopColor;
     }
     if (colour) container.style.setProperty("--claude-usage-separator", colour);
     else container.style.removeProperty("--claude-usage-separator");
